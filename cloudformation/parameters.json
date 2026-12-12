@@ -1,0 +1,6 @@
+{
+  "ProjectName": "cfn-nested",
+  "InstanceBaseName": "ci-instc",
+  "Environment": "devl",
+  "CiSuffix": ""
+}
