@@ -10,7 +10,9 @@ This is a **CloudFormation template repository** that provides a reusable nested
 
 - Single nested CloudFormation template: `cloudformation/template.yaml`
 - Instance `Name` tag built from project, base name, environment, region, and optional CI suffix
-- IMDSv2 required on the instance
+- Instance type limited to an allowed list (`t2.micro` through `t3.large`); AMI resolved from an SSM parameter (latest Amazon Linux 2023 by default)
+- IMDSv2 required on the instance (`HttpTokens: required`)
+- Optional existing key pair for non-CI deployments
 - Optional instance profile for an existing IAM role
 - Optional Base64 user data, passed through as-is
 - Optional registration with an existing target group, via a custom resource
@@ -83,7 +85,7 @@ Select `feat`, `fix`, or `chore` type. Only `feat` and `fix` trigger releases.
 
 ### Nested Stack Pattern
 
-This repo provides a **nested stack template**, referenced from parent/root CloudFormation stacks via `TemplateURL`. The template is self-contained and exports outputs for cross-stack references.
+This repo provides a **nested stack template**, referenced from parent/root CloudFormation stacks via `TemplateURL`. The template is self-contained and exposes its values through the `Outputs` section. It declares no `Export` entries.
 
 - **Parent stack** calls: `AWS::CloudFormation::Stack` with `TemplateURL` pointing to S3
 - **Nested template** outputs values via the `Outputs` section
@@ -97,17 +99,25 @@ This repo provides a **nested stack template**, referenced from parent/root Clou
 
 Example: `myproject-web-devl-us-east-1` (or `myproject-web-devl-us-east-1-build-42` with a CI suffix)
 
+The instance also carries an `Environment` tag set to the `Environment` parameter.
+
+Network and CI resource `Name` tags follow `{ProjectName}-{Environment}-{AWS::Region}-{role}-{CiSuffix}`, where `role` is `vpc`, `igw`, `public`, `public-rt`, `sg`, or `key`.
+
 ### Conditional Behavior
 
 Conditions in `cloudformation/template.yaml`:
 
-- `HasCiSuffix`: `CiSuffix` is set. Creates the network (VPC, internet gateway, public subnet, route table, security group), a key pair, and suffixes resource `Name` tags. Ignores `SubnetId`, `SecurityGroupIds`, and `KeyName`
+- `HasCiSuffix`: `CiSuffix` is set. Creates the network (VPC from `VpcCidr`, internet gateway, public subnet from `PublicSubnetCidr` in the first AZ with public IP on launch, route table, security group with no inbound rules and all outbound allowed) and a key pair, and suffixes resource `Name` tags. Ignores `SubnetId`, `SecurityGroupIds`, and `KeyName`
 - `HasInstanceRole`: `InstanceRoleName` is set. Creates an instance profile for the role
 - `HasUserData`: `UserDataBase64` is set. Passed to the instance as user data
-- `HasKeyName`: `KeyName` is set and `CiSuffix` is empty. Attaches an existing key pair
+- `HasKeyName`: `KeyName` is set. Attaches an existing key pair. Only used when `CiSuffix` is empty, because CI deployments always use their own key pair
 - `HasTargetGroup`: `TargetGroupArn` is set. Creates the target registration resources
 
 A rule (`RequireExistingNetwork`) requires `SubnetId` when `CiSuffix` is empty.
+
+### CI Key Pair
+
+When `CiSuffix` is set, the `KeyPair` resource creates a key pair named `{AWS::StackName}-key` (RSA, PEM). CloudFormation stores the private key in SSM Parameter Store under `/ec2/keypair/<key-pair-id>`. The `KeyPairName` output returns the key pair name.
 
 ### Target Group Registration
 
@@ -125,24 +135,35 @@ Do not add an `AWS::ElasticLoadBalancingV2::TargetGroupAttachment` resource. It 
 - `UserDataBase64` must already be Base64 encoded and is limited to 4096 characters (the CloudFormation parameter limit)
 - `CiSuffix` is limited to 30 characters, letters, numbers, and hyphens
 - `SecurityGroupIds` is a `CommaDelimitedList`
+- `ProjectName` and `InstanceBaseName`: up to 20 characters, lowercase letters, numbers, and hyphens
+- `ImageId` is an SSM parameter type (`AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>`). It accepts an AMI ID or an SSM parameter name
+- `InstanceType` is an `AllowedValues` list: `t2.micro`, `t3.micro`, `t3.small`, `t3.medium`, `t3.large`
+- `VpcCidr` and `PublicSubnetCidr` must be IPv4 CIDRs between /16 and /28
+- `InstanceRoleName` is a role name (up to 64 characters, no ARN)
+- `TargetGroupArn` must be an `arn:aws...:elasticloadbalancing:...:targetgroup/...` ARN or empty
+- `TargetPort` is a `Number` from 1 to 65535, default 80
 - `cfn-lint` rule W1030 is ignored for the whole template because the empty defaults for `SubnetId` and `SecurityGroupIds` fail the ID patterns on the non-CI branch. Keep this in mind if you change those defaults
 
 ## Key Files to Understand
 
 ### `cloudformation/template.yaml`
 
-**Purpose:** Creates one EC2 instance, with optional instance profile, user data, CI network, and target group registration
+**Purpose:** Creates one EC2 instance, with optional instance profile, user data, CI network and key pair, and target group registration
 
 **Key inputs:**
 
-- `ProjectName` (required): Project prefix used in the `Name` tag
+- `ProjectName` (default: `cfn-nstd`): Project prefix used in the `Name` tag
 - `InstanceBaseName` (default: `ec2`): Base name in the `Name` tag
-- `Environment`: `devl`, `test`, or `prod`
+- `Environment` (default: `devl`): `devl`, `test`, or `prod`
 - `CiSuffix`: Optional suffix. Switches the template into CI mode
-- `SubnetId` and `SecurityGroupIds`: Required when `CiSuffix` is empty
+- `ImageId` (default: latest Amazon Linux 2023 SSM parameter): AMI ID or SSM parameter holding it
+- `InstanceType` (default: `t2.micro`): One of the allowed types listed above
+- `KeyName`: Optional existing key pair. Used only when `CiSuffix` is empty
+- `VpcCidr` (default: `10.0.0.0/16`) and `PublicSubnetCidr` (default: `10.0.1.0/24`): Used only when `CiSuffix` is set
+- `SubnetId` and `SecurityGroupIds`: Required when `CiSuffix` is empty. Ignored when it is set
 - `InstanceRoleName`: Name (not ARN) of an existing IAM role
-- `UserDataBase64`: Optional Base64 user data
-- `TargetGroupArn` and `TargetPort`: Optional target group registration
+- `UserDataBase64`: Optional Base64 user data, up to 4096 characters
+- `TargetGroupArn` and `TargetPort` (default: `80`): Optional target group registration
 
 **Key outputs:**
 
@@ -152,6 +173,8 @@ Do not add an `AWS::ElasticLoadBalancingV2::TargetGroupAttachment` resource. It 
 - `VpcId`, `PublicSubnetId`, `SecurityGroupId`, `KeyPairName`: When `CiSuffix` is set
 
 The outputs do not declare `Export`, so parent stacks read them with `!GetAtt NestedStack.Outputs.<OutputName>`. Add an `Export` only if a cross-stack import is needed.
+
+**Key resources:** `Instance` (`AWS::EC2::Instance`), `InstanceProfile` (`HasInstanceRole`), `Vpc`, `InternetGateway`, `InternetGatewayAttachment`, `PublicSubnet`, `PublicRouteTable`, `PublicRoute`, `PublicSubnetRouteTableAssociation`, `SecurityGroup`, `KeyPair` (all network resources and the key pair are `HasCiSuffix`), `TargetRegistrationRole`, `TargetRegistrationFunction`, `TargetRegistration` (`HasTargetGroup`).
 
 ### `.github/workflows/ci.yaml`
 
@@ -201,12 +224,19 @@ aws cloudformation validate-template --template-body file://cloudformation/templ
 aws cloudformation deploy \
   --template-file cloudformation/template.yaml \
   --stack-name cfn-nstd-ec2-devl \
-  --parameter-overrides file://cloudformation/parameters.json \
+  --parameter-overrides \
+    ProjectName=cfn-nested \
+    InstanceBaseName=ci-instc \
+    Environment=devl \
+    SubnetId=subnet-xxxxxxxx \
+    SecurityGroupIds=sg-xxxxxxxx \
   --capabilities CAPABILITY_IAM \
   --region us-east-1
 ```
 
-`CAPABILITY_IAM` is needed when an instance profile is created or a target group is set.
+`aws cloudformation deploy` does not read `parameters.json`. Its flat key/value format is not a CLI input, so pass overrides explicitly. The subnet and security group IDs are placeholders. Non-CI deployments need both.
+
+`CAPABILITY_IAM` is needed when the template creates IAM resources: the target registration role (when a target group is set) or the instance profile (when an instance role is set).
 
 The CI workflow (`ci.yaml`) runs validation and deployment automatically, then cleans up.
 
